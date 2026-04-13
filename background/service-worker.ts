@@ -1,18 +1,20 @@
-import { z } from 'zod'
-import { normalizeAIResponse } from '../utils/ai-normalizer'
-import { getModelAdapter } from '../utils/model-adapter'
 import { validateAction } from '../utils/action-validator'
-import {
-  enforceIntentActionConsistency,
-  isHttpLikeActionType,
-  routeDeterministicAction,
-} from '../utils/intent-router'
+import { isHttpLikeActionType } from '../utils/intent-router'
+import type { AgentExecutor } from '../core/agent/executor'
+import { ShortTermMemory } from '../core/agent/memory/shortTerm'
+import { createChromeLongTermMemory } from './handlers/chromeLongTermMemory'
+import { getPersistedImraboState } from '../utils/storage'
+import { DEFAULT_SECURITY_CONFIG } from '../utils/constants'
+import { createTask, getTask, updateTask, findActiveTasks, claimTaskLock, releaseTaskLock } from './tasks'
+import { evaluateStepResult } from '../core/agent/evaluator'
+import { generatePlanFromAI } from '../core/agent/planner'
+import { observeContext } from '../core/agent/context'
 import type {
   ActionPayload,
-  AIConfig,
-  AIResponse,
   ApiExecutePayload,
   ApiResponseData,
+  AIConfig,
+  AppSettings,
   BrowserContext,
   RuntimeMessage,
   RuntimeResult,
@@ -22,31 +24,6 @@ const DEFAULT_TIMEOUT_MS = 15000
 const VIRTUAL_FILE_PREFIX = 'imrabo.fs.'
 const NOTIFICATION_ICON_DATA_URL =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Yk5YxkAAAAASUVORK5CYII='
-
-const aiMessageSchema = z.object({
-  role: z.enum(['user', 'assistant']),
-  content: z.string().min(1),
-})
-
-const aiRequestSchema = z.object({
-  input: z.string().min(1),
-  config: z.object({
-    provider: z.enum(['openai', 'lmstudio', 'custom']),
-    baseUrl: z.string().min(1),
-    apiKey: z.string().optional(),
-    model: z.string().min(1),
-  }),
-  messages: z.array(aiMessageSchema),
-  browserContext: z
-    .object({
-      url: z.string().min(1),
-      title: z.string().min(1),
-      selectionText: z.string().optional(),
-      activeElementText: z.string().optional(),
-    })
-    .nullable()
-    .optional(),
-})
 
 chrome.runtime.onInstalled.addListener(async () => {
   await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true })
@@ -72,6 +49,16 @@ async function handleMessage(message: RuntimeMessage): Promise<RuntimeResult<unk
       message.payload.security,
       message.payload.environment,
     )
+
+    try {
+      const { validateActionSafety } = await import('../core/safety/validator')
+      validateActionSafety(validated.action, message.payload.security)
+    } catch (sErr) {
+      const { logSafetyEvent } = await import('./handlers/safetyLogger')
+      const reason = sErr instanceof Error && (sErr as any).reason ? (sErr as any).reason : (sErr instanceof Error ? sErr.message : 'safety_rejected')
+      await logSafetyEvent({ action: validated.action, reason, details: (sErr as any).details ?? null })
+      return { ok: false, error: `safety_rejected: ${String(reason)}` }
+    }
 
     if (isHttpLikeAction(validated.action.type)) {
       if (message.payload.settings.debugMode) {
@@ -100,34 +87,135 @@ async function handleMessage(message: RuntimeMessage): Promise<RuntimeResult<unk
     }
   }
 
-  if (message.type === 'AI_PROCESS') {
-    const aiResponse = await processWithProvider(
-      message.payload.input,
-      message.payload.config,
-      message.payload.messages,
-      message.payload.browserContext ?? null,
-      message.payload.settings.debugMode,
+  if (message.type === 'START_TASK' || message.type === 'AI_PROCESS') {
+    const payload = message.payload as {
+      input: string
+      config: AIConfig
+      environment: Record<string, string>
+      settings: AppSettings
+      messages: Array<{ role: 'user' | 'assistant'; content: string }>
+      browserContext?: BrowserContext | null
+    }
+
+    const context = payload.browserContext ?? (await observeContext())
+    const shortTerm = new ShortTermMemory({ maxEntries: 300 })
+    const longTerm = createChromeLongTermMemory({ maxEntries: 2000 })
+    const longSnapshot = await longTerm.getMemory({ limit: 30 })
+
+    // Seed planner with a stable short-term snapshot derived from recent conversation.
+    for (const msg of payload.messages.slice(-20)) {
+      await shortTerm.addMemory('conversation', msg)
+    }
+    const shortSnapshot = await shortTerm.getMemory({ limit: 50 })
+
+    const plan = await generatePlanFromAI(
+      payload.input,
+      payload.config,
+      payload.messages,
+      context,
+      payload.settings.debugMode,
+      {
+        shortTerm: {
+          addMemory: async () => shortSnapshot[0]!,
+          getMemory: async () => shortSnapshot,
+          clearMemory: async () => undefined,
+        },
+        longTerm: {
+          addMemory: async () => longSnapshot[0]!,
+          getMemory: async () => longSnapshot,
+          clearMemory: async () => undefined,
+        },
+      },
     )
 
-    if (aiResponse.actions && aiResponse.actions.length > 0) {
-      return {
-        ok: true,
-        data: { actions: aiResponse.actions } satisfies AIResponse,
-      }
+    if (!plan.steps || plan.steps.length === 0) {
+      return { ok: true, data: { message: plan.summary || 'No actionable plan generated.' } }
     }
 
-    if (aiResponse.action) {
-      return {
-        ok: true,
-        data: { action: aiResponse.action } satisfies AIResponse,
-      }
-    }
+    const task = await createTask({
+      input: payload.input,
+      config: payload.config,
+      environment: payload.environment,
+      settings: payload.settings,
+      messages: payload.messages,
+      browserContext: context,
+      plan,
+      memorySnapshot: {
+        shortTerm: shortSnapshot,
+        longTerm: longSnapshot,
+      },
+    })
+
+    chrome.alarms.create(`${ALARM_PREFIX}${task.id}`, { when: Date.now() + 100 })
+    notifyTaskUpdate(task.id, 'pending', 0, task.plan?.steps.length ?? 0, plan.summary)
 
     return {
       ok: true,
       data: {
-        message: aiResponse.message || 'I am ready to help with your next request.',
-      } satisfies AIResponse,
+        taskId: task.id,
+        message: `Task created with ${task.plan?.steps.length ?? 0} step(s).`,
+        steps: task.plan?.steps.length ?? 0,
+      },
+    }
+  }
+
+  if (message.type === 'GET_TASK_STATUS') {
+    const task = await getTask(message.payload.taskId)
+    if (!task) {
+      return { ok: false, error: 'task_not_found' }
+    }
+    return {
+      ok: true,
+      data: {
+        taskId: task.id,
+        status: task.status,
+        currentStep: task.currentStepIndex,
+        totalSteps: task.plan?.steps.length ?? 0,
+        lastError: task.lastError ?? null,
+      },
+    }
+  }
+
+  if (message.type === 'CANCEL_TASK') {
+    const task = await getTask(message.payload.taskId)
+    if (!task) {
+      return { ok: false, error: 'task_not_found' }
+    }
+
+    if (task.status === 'completed' || task.status === 'failed' || task.status === 'cancelled') {
+      return {
+        ok: true,
+        data: {
+          taskId: task.id,
+          status: task.status,
+          currentStep: task.currentStepIndex,
+          totalSteps: task.plan?.steps.length ?? 0,
+        },
+      }
+    }
+
+    const updated = await updateTask(task.id, {
+      status: 'cancelled',
+      lastError: 'cancelled_by_user',
+    })
+    await chrome.alarms.clear(`${ALARM_PREFIX}${task.id}`)
+    notifyTaskUpdate(
+      updated.id,
+      'cancelled',
+      updated.currentStepIndex,
+      updated.plan?.steps.length ?? 0,
+      'Cancelled by user',
+      'cancelled_by_user',
+    )
+
+    return {
+      ok: true,
+      data: {
+        taskId: updated.id,
+        status: updated.status,
+        currentStep: updated.currentStepIndex,
+        totalSteps: updated.plan?.steps.length ?? 0,
+      },
     }
   }
 
@@ -135,6 +223,28 @@ async function handleMessage(message: RuntimeMessage): Promise<RuntimeResult<unk
     ok: false,
     error: 'Unsupported runtime message type',
   }
+}
+
+function notifyTaskUpdate(
+  taskId: string,
+  status: 'pending' | 'running' | 'completed' | 'failed' | 'cancelled',
+  currentStep: number,
+  totalSteps: number,
+  summary?: string,
+  error?: string,
+) {
+  void chrome.runtime.sendMessage({
+    type: status === 'completed' || status === 'failed' || status === 'cancelled' ? 'TASK_COMPLETE' : 'TASK_UPDATE',
+    payload: {
+      taskId,
+      status,
+      currentStep,
+      totalSteps,
+      summary,
+      error,
+      executedSteps: currentStep,
+    },
+  })
 }
 
 async function executeApiAction(
@@ -687,177 +797,6 @@ async function getActiveTab(): Promise<chrome.tabs.Tab | undefined> {
   return tabs[0]
 }
 
-async function processWithProvider(
-  input: string,
-  config: AIConfig,
-  history: Array<{ role: 'user' | 'assistant'; content: string }>,
-  browserContext: BrowserContext | null,
-  debugMode: boolean,
-): Promise<AIResponse> {
-  const validatedRequest = aiRequestSchema.parse({
-    input,
-    config,
-    messages: history,
-    browserContext,
-  })
-
-  const modelAdapter = getModelAdapter(validatedRequest.config)
-  const deterministicAction = routeDeterministicAction(validatedRequest.input)
-
-  if (deterministicAction) {
-    if (debugMode) {
-      console.info('[Imrabo][Planner] input', validatedRequest.input)
-      console.info('[Imrabo][Planner] output', { action: deterministicAction })
-    }
-
-    return { action: deterministicAction }
-  }
-
-  const requestUrl = buildChatCompletionsUrl(validatedRequest.config)
-  const apiKey = validatedRequest.config.apiKey?.trim()
-  const authorizationToken = apiKey || defaultAuthorizationToken(validatedRequest.config.provider)
-
-  const providerHeaders: Record<string, string> = {
-    'Content-Type': 'application/json',
-    Authorization: `Bearer ${authorizationToken}`,
-  }
-
-  const requestPayload = {
-    model: validatedRequest.config.model,
-    temperature: validatedRequest.config.provider === 'openai' ? 0.1 : 0.2,
-    messages: [
-      {
-        role: 'system' as const,
-        content: buildPlannerPrompt(modelAdapter.plannerHint, validatedRequest.browserContext ?? null),
-      },
-      ...validatedRequest.messages,
-      {
-        role: 'user' as const,
-        content: validatedRequest.input,
-      },
-    ],
-  }
-
-  if (debugMode) {
-    console.info('[Imrabo][AI] requestUrl', requestUrl)
-    console.info('[Imrabo][AI] requestPayload', {
-      ...requestPayload,
-      messagesCount: requestPayload.messages.length,
-    })
-  }
-
-  const response = await fetch(requestUrl, {
-    method: 'POST',
-    headers: providerHeaders,
-    body: JSON.stringify(requestPayload),
-  })
-
-  const rawResponse = await response.text()
-
-  if (debugMode) {
-    console.info('[Imrabo][AI] rawResponse', rawResponse.slice(0, 1500))
-  }
-
-  if (!response.ok) {
-    throw new Error(`AI provider failed: ${response.status} ${rawResponse}`)
-  }
-
-  let aiContent = rawResponse
-  try {
-    const envelope = JSON.parse(rawResponse) as {
-      choices?: Array<{ message?: { content?: string | null } }>
-    }
-    const extracted = envelope.choices?.[0]?.message?.content?.trim()
-    if (extracted) {
-      aiContent = extracted
-    }
-  } catch (error) {
-    if (debugMode) {
-      console.warn('[Imrabo][AI] envelopeParseError', error)
-    }
-  }
-
-  const normalized = normalizeAIResponse(aiContent, {
-    mode: modelAdapter.normalizationMode,
-    debug: debugMode,
-  })
-
-  const guarded = enforceIntentActionConsistency(validatedRequest.input, normalized)
-  if (debugMode) {
-    console.info('[Imrabo][Planner] input', validatedRequest.input)
-    console.info('[Imrabo][Planner] output', guarded)
-  }
-
-  return guarded
-}
-
-function buildChatCompletionsUrl(config: AIConfig): string {
-  const normalizedBase = normalizeBaseUrl(config)
-  return `${normalizedBase}/v1/chat/completions`
-}
-
-function normalizeBaseUrl(config: AIConfig): string {
-  const fallbackBaseUrl =
-    config.provider === 'lmstudio' ? 'http://localhost:1234' : 'https://api.openai.com'
-  const rawBaseUrl = config.baseUrl?.trim() || fallbackBaseUrl
-
-  let parsed: URL
-  try {
-    parsed = new URL(rawBaseUrl)
-  } catch {
-    throw new Error('AI baseUrl is invalid')
-  }
-
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error('AI baseUrl must use http or https')
-  }
-
-  parsed.pathname = ''
-  parsed.search = ''
-  parsed.hash = ''
-
-  return parsed.toString().replace(/\/$/, '')
-}
-
-function defaultAuthorizationToken(provider: AIConfig['provider']): string {
-  if (provider === 'lmstudio') {
-    return 'lm-studio'
-  }
-
-  return 'imrabo-default'
-}
-
-function buildPlannerPrompt(plannerHint: string, browserContext: BrowserContext | null): string {
-  const basePrompt = [
-    'You are Imrabo AI action planner.',
-    'Return one JSON object only.',
-    'Allowed formats:',
-    '{"action":{"type":"EXECUTE_API|HTTP_GET|HTTP_POST|HTTP_PUT|HTTP_DELETE|UPLOAD_FILE|USE_ENV|CUSTOM|BROWSER_NAVIGATE|BROWSER_OPEN_TAB|BROWSER_OPEN_MULTIPLE_TABS|BROWSER_SWITCH_TAB|BROWSER_LIST_TABS|BROWSER_RELOAD|BROWSER_BACK|BROWSER_FORWARD|BROWSER_CLOSE_TAB|BROWSER_FIND|BROWSER_CLICK|BROWSER_INPUT|BROWSER_SCROLL|BROWSER_SELECT|BROWSER_HOVER|BROWSER_SCREENSHOT|BROWSER_GET_DOM|BROWSER_GET_TEXT|PARSE_PAGE|EXTRACT_ENTITIES|SUMMARIZE_PAGE|DOWNLOAD_FILE|READ_FILE|WRITE_FILE|LIST_FILES|GET_COOKIES|SET_COOKIES|CLEAR_COOKIES|GET_LOCAL_STORAGE|WAIT|LOG|NOTIFY|PLAN|THINK|VALIDATE","payload":{}}}',
-    '{"message":"short natural response"}',
-    'DO NOT use EXECUTE_API or HTTP_* actions for browser tasks.',
-    'Use BROWSER_* actions for navigation, tab control, click, input, scroll, and page extraction.',
-    'If user asks to navigate, open, reload, go back, go forward, or close tabs, prefer a browser action.',
-    'If user asks to click, type, scroll, extract page data, or inspect DOM/text, use browser interaction actions.',
-    'If user asks for network calls, prefer explicit HTTP_* actions or EXECUTE_API.',
-    'If the request is about the current page, selected text, or focused content, use browser context.',
-    'If user asks for API/task, prefer action. For casual chat, use message.',
-    'No markdown and no code fences.',
-  ]
-
-  const contextPrompt = browserContext
-    ? [
-        'Browser context available:',
-        `Current page title: ${browserContext.title}`,
-        `Current page url: ${browserContext.url}`,
-        browserContext.selectionText ? `Selected text: ${browserContext.selectionText}` : 'Selected text: none',
-        browserContext.activeElementText ? `Active element text: ${browserContext.activeElementText}` : 'Active element text: none',
-        'Use this context when it helps answer the user or plan an action.',
-      ]
-    : ['Browser context unavailable.', 'Ask the user to focus the page or select text if page context matters.']
-
-  return [...basePrompt, ...contextPrompt, plannerHint].join(' ')
-}
-
 function redactHeaders(headers: Record<string, string>): Record<string, string> {
   const redacted: Record<string, string> = {}
   for (const [key, value] of Object.entries(headers)) {
@@ -867,3 +806,244 @@ function redactHeaders(headers: Record<string, string>): Record<string, string> 
   }
   return redacted
 }
+
+// Alarm-driven task execution (Manifest V3 friendly)
+const ALARM_PREFIX = 'imrabo_task_'
+const STEPS_PER_ALARM = 1
+const NEXT_ALARM_DELAY_MS = 1000
+const TASK_LOCK_LEASE_MS = 12000
+
+function resolvePlaceholders(payload: unknown, bindings: Record<string, unknown>): unknown {
+  const text = JSON.stringify(payload)
+  const replaced = text.replace(/\*\*([A-Z0-9_:.\-]+)\*\*/g, (_, token: string) => {
+    if (token === 'ACTIVE_TAB') {
+      return JSON.stringify(bindings.ACTIVE_TAB ?? null)
+    }
+    const v = bindings[token]
+    return JSON.stringify(v ?? `**${token}**`)
+  })
+  try {
+    return JSON.parse(replaced)
+  } catch {
+    return payload
+  }
+}
+
+chrome.alarms.onAlarm.addListener(async (alarm) => {
+  let lockOwnerId: string | null = null
+  let taskId: string | null = null
+  try {
+    if (!alarm?.name || !alarm.name.startsWith(ALARM_PREFIX)) return
+    taskId = alarm.name.slice(ALARM_PREFIX.length)
+    const task = await getTask(taskId)
+    if (!task) return
+
+    if (task.status === 'completed' || task.status === 'failed' || task.status === 'cancelled') {
+      return
+    }
+
+    lockOwnerId = `${Date.now()}-${Math.random()}`
+    const locked = await claimTaskLock(taskId, lockOwnerId, TASK_LOCK_LEASE_MS)
+    if (!locked) {
+      return
+    }
+
+    await updateTask(taskId, { status: 'running' })
+    notifyTaskUpdate(taskId, 'running', task.currentStepIndex, task.plan?.steps.length ?? 0)
+
+    // rehydrate memories
+    const shortTerm = new ShortTermMemory({ maxEntries: 300 })
+    const longTerm = createChromeLongTermMemory({ maxEntries: 2000 })
+    for (const s of task.memorySnapshot.shortTerm || []) {
+      try {
+        await shortTerm.addMemory(s.type, s.data, { tags: s.tags })
+      } catch {}
+    }
+
+    const persisted = await getPersistedImraboState()
+    const security = persisted?.securityConfig ?? DEFAULT_SECURITY_CONFIG
+
+    const executor: AgentExecutor = {
+      async executeAction(action: ActionPayload, ctx) {
+        try {
+          const validated = validateAction(action, security, ctx.environment, task.input)
+
+          // safety validation
+          try {
+            const { validateActionSafety } = await import('../core/safety/validator')
+            validateActionSafety(validated.action, security)
+          } catch (sErr) {
+            const { logSafetyEvent } = await import('./handlers/safetyLogger')
+            const reason = sErr instanceof Error && (sErr as any).reason ? (sErr as any).reason : (sErr instanceof Error ? sErr.message : 'safety_rejected')
+            await logSafetyEvent({ action: validated.action, reason, details: (sErr as any).details ?? null })
+            return {
+              action: validated.action,
+              executed: false,
+              cancelled: true,
+              userMessage: `safety_rejected: ${String(reason)}`,
+            }
+          }
+
+          if (validated.requiresConfirmation) {
+            return {
+              action: validated.action,
+              executed: false,
+              cancelled: true,
+              userMessage: validated.confirmationReason,
+            }
+          }
+
+          if (isHttpLikeAction(validated.action.type)) {
+            const api = await executeApiAction(validated.action.payload as ApiExecutePayload, ctx.settings.debugMode)
+            return {
+              action: validated.action,
+              executed: true,
+              response: api,
+            }
+          }
+
+          const actionResult = await executeActionByType(validated.action, ctx.environment)
+          return {
+            action: validated.action,
+            executed: true,
+            response: null,
+            planSummary: typeof actionResult === 'string' ? actionResult : JSON.stringify(actionResult).slice(0, 500),
+          }
+        } catch (err: unknown) {
+          const messageStr = err instanceof Error ? err.message : String(err)
+          return { action, executed: false, userMessage: messageStr }
+        }
+      },
+    }
+
+    // execute a bounded number of steps per alarm tick
+    let current = task
+    for (let i = 0; i < STEPS_PER_ALARM; i++) {
+      if (!current.plan || current.currentStepIndex >= (current.plan.steps?.length ?? 0)) break
+      const step = current.plan.steps[current.currentStepIndex]
+      const stepState = current.stepStates[current.currentStepIndex]
+
+      // idempotency guard
+      if (stepState?.status === 'completed' || (!step.idempotent && stepState?.attempts && stepState.attempts > 0)) {
+        current = await updateTask(taskId, {
+          currentStepIndex: current.currentStepIndex + 1,
+        })
+        continue
+      }
+
+      if (current.stepStates[current.currentStepIndex]) {
+        current.stepStates[current.currentStepIndex] = {
+          ...current.stepStates[current.currentStepIndex],
+          status: 'running',
+          attempts: (current.stepStates[current.currentStepIndex]?.attempts ?? 0) + 1,
+        }
+      }
+      current = await updateTask(taskId, { stepStates: current.stepStates })
+
+      notifyTaskUpdate(taskId, 'running', current.currentStepIndex + 1, current.plan?.steps.length ?? 0, `Running ${step.id}`)
+
+      const activeTab = await getActiveTab()
+      const resolvedAction: ActionPayload = {
+        type: step.action.type,
+        payload: resolvePlaceholders(step.action.payload, {
+          ...current.resourceBindings,
+          ACTIVE_TAB: activeTab?.id ?? null,
+        }),
+      }
+
+      let result
+      try {
+        result = await executor.executeAction(resolvedAction, {
+          environment: current.environment,
+          settings: current.settings,
+          debug: false,
+        })
+      } catch (err: unknown) {
+        result = { action: resolvedAction, executed: false, userMessage: err instanceof Error ? err.message : String(err) } as any
+      }
+
+      // persist short-term and long-term memory
+      try {
+        await shortTerm.addMemory('action', { action: resolvedAction, result })
+      } catch {}
+
+      try {
+        if (result.executed && result.response && (result.response.ok || result.response.body)) {
+          const bodyPreview = String(JSON.stringify(result.response.body || '')).slice(0, 2000)
+          await longTerm.addMemory('fact', { action: resolvedAction.type, summary: bodyPreview })
+        }
+      } catch {}
+
+      if (activeTab?.id && resolvedAction.type === 'BROWSER_OPEN_TAB') {
+        current.resourceBindings.ACTIVE_TAB = activeTab.id
+      }
+
+      if (current.stepStates[current.currentStepIndex]) {
+        current.stepStates[current.currentStepIndex] = {
+          ...current.stepStates[current.currentStepIndex],
+          status: result.executed ? 'completed' : 'failed',
+          lastError: result.executed ? null : result.userMessage || 'step_failed',
+        }
+      }
+
+      // append executed step and advance index
+      current = await updateTask(taskId, {
+        executedSteps: [...(current.executedSteps || []), result],
+        stepStates: current.stepStates,
+        resourceBindings: current.resourceBindings,
+        memorySnapshot: {
+          ...current.memorySnapshot,
+          shortTerm: await shortTerm.getMemory({ limit: 80 }),
+          longTerm: await longTerm.getMemory({ limit: 80 }),
+        },
+        currentStepIndex: current.currentStepIndex + 1,
+      })
+
+      const evalRes = evaluateStepResult(result)
+      if (!evalRes.shouldContinue) {
+        await updateTask(taskId, { status: evalRes.reason === 'cancelled' ? 'cancelled' : 'failed', lastError: evalRes.reason })
+        notifyTaskUpdate(taskId, evalRes.reason === 'cancelled' ? 'cancelled' : 'failed', current.currentStepIndex, current.plan?.steps.length ?? 0, undefined, evalRes.reason)
+        return
+      }
+    }
+
+    const latest = await getTask(taskId)
+    if (!latest) return
+    if (latest.currentStepIndex >= (latest.plan?.steps?.length ?? 0)) {
+      await updateTask(taskId, { status: 'completed' })
+      notifyTaskUpdate(taskId, 'completed', latest.currentStepIndex, latest.plan?.steps.length ?? 0)
+      return
+    }
+
+    // schedule next alarm to continue execution
+    chrome.alarms.create(`${ALARM_PREFIX}${taskId}`, { when: Date.now() + NEXT_ALARM_DELAY_MS })
+    await updateTask(taskId, { status: 'running' })
+  } catch (err: unknown) {
+    const id = taskId ?? (err && typeof err === 'object' && 'taskId' in (err as any) ? (err as any).taskId : undefined) as string | undefined
+    const msg = err instanceof Error ? err.message : String(err)
+    if (id) {
+      try {
+        await updateTask(id, { status: 'failed', lastError: msg })
+        const failedTask = await getTask(id)
+        notifyTaskUpdate(id, 'failed', failedTask?.currentStepIndex ?? 0, failedTask?.plan?.steps.length ?? 0, undefined, msg)
+      } catch {}
+    }
+    console.error('[Imrabo][TaskAlarm] unhandled', err)
+  } finally {
+    if (taskId && lockOwnerId) {
+      await releaseTaskLock(taskId, lockOwnerId)
+    }
+  }
+})
+
+// On startup, schedule any pending/running tasks so execution resumes
+;(async function schedulePendingTasksOnStartup() {
+  try {
+    const pending = await findActiveTasks()
+    for (const t of pending) {
+      chrome.alarms.create(`${ALARM_PREFIX}${t.id}`, { when: Date.now() + 1000 })
+    }
+  } catch (err) {
+    console.warn('[Imrabo][Startup] could not schedule pending tasks', err)
+  }
+})()

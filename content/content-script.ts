@@ -10,6 +10,21 @@ chrome.runtime.onMessage.addListener((message, _, sendResponse) => {
     return true
   }
 
+  if (message?.type === 'IMRABO_OBSERVE_CONTEXT') {
+    sendResponse({
+      ok: true,
+      context: {
+        url: window.location.href,
+        title: document.title,
+        selectedText: getSelectionText(),
+        inputs: getInteractiveElements().inputs,
+        buttons: getInteractiveElements().buttons,
+        links: getInteractiveElements().links,
+      },
+    })
+    return true
+  }
+
   if (message?.type === 'IMRABO_DOM_ACTION') {
     void (async () => {
       try {
@@ -245,22 +260,24 @@ function findElementByText(text?: string): Element | null {
     return null
   }
 
-  const candidates = Array.from(document.querySelectorAll('button,a,input,textarea,[role="button"],label,span,div'))
+  const candidates = Array.from(document.querySelectorAll('button,a,input,textarea,select,[role="button"],label,span,div'))
     .filter((el) => (el as HTMLElement).offsetParent !== null)
     .slice(0, 600)
 
+  let best: { score: number; el: Element } | null = null
   for (const candidate of candidates) {
-    const content = ((candidate as HTMLElement).innerText || candidate.textContent || '').trim().toLowerCase()
-    if (!content) {
-      continue
-    }
+    const content = collectElementSignals(candidate)
+    if (content.size === 0) continue
 
-    if (content === target || content.includes(target) || target.includes(content)) {
-      return candidate
+    for (const signal of content) {
+      const score = fuzzyScore(signal, target)
+      if (score >= 0.72 && (!best || score > best.score)) {
+        best = { score, el: candidate }
+      }
     }
   }
 
-  return null
+  return best?.el ?? null
 }
 
 function inferTextFromSelector(selector?: string): string | undefined {
@@ -275,6 +292,74 @@ function inferTextFromSelector(selector?: string): string | undefined {
     .trim()
 
   return cleaned || undefined
+}
+
+function getInteractiveElements(): {
+  inputs: Array<{ id?: string; name?: string; placeholder?: string; type?: string }>
+  buttons: Array<{ text?: string; ariaLabel?: string; role?: string }>
+  links: Array<{ text?: string; href?: string }>
+} {
+  const inputs = Array.from(document.querySelectorAll('input,textarea,select'))
+    .slice(0, 120)
+    .map((el) => ({
+      id: (el as HTMLElement).id || undefined,
+      name: (el as HTMLInputElement).name || undefined,
+      placeholder: (el as HTMLInputElement).placeholder || undefined,
+      type: (el as HTMLInputElement).type || undefined,
+    }))
+
+  const buttons = Array.from(document.querySelectorAll('button,[role="button"],input[type="button"],input[type="submit"]'))
+    .slice(0, 120)
+    .map((el) => ({
+      text: ((el as HTMLElement).innerText || (el as HTMLInputElement).value || el.textContent || '').trim() || undefined,
+      ariaLabel: el.getAttribute('aria-label') || undefined,
+      role: el.getAttribute('role') || undefined,
+    }))
+
+  const links = Array.from(document.querySelectorAll('a[href]'))
+    .slice(0, 200)
+    .map((el) => ({
+      text: (el.textContent || '').trim() || undefined,
+      href: (el as HTMLAnchorElement).href || undefined,
+    }))
+
+  return { inputs, buttons, links }
+}
+
+function collectElementSignals(el: Element): Set<string> {
+  const out = new Set<string>()
+  const node = el as HTMLElement
+  const input = el as HTMLInputElement
+
+  const text = (node.innerText || el.textContent || '').trim().toLowerCase()
+  const aria = (el.getAttribute('aria-label') || '').trim().toLowerCase()
+  const role = (el.getAttribute('role') || '').trim().toLowerCase()
+  const placeholder = (input.placeholder || '').trim().toLowerCase()
+  const value = (input.value || '').trim().toLowerCase()
+
+  if (text) out.add(text)
+  if (aria) out.add(aria)
+  if (role) out.add(role)
+  if (placeholder) out.add(placeholder)
+  if (value) out.add(value)
+
+  return out
+}
+
+function fuzzyScore(a: string, b: string): number {
+  if (!a || !b) return 0
+  if (a === b) return 1
+  if (a.includes(b) || b.includes(a)) return 0.9
+
+  const aTokens = new Set(a.split(/\s+/).filter(Boolean))
+  const bTokens = new Set(b.split(/\s+/).filter(Boolean))
+  if (aTokens.size === 0 || bTokens.size === 0) return 0
+
+  let overlap = 0
+  for (const token of aTokens) {
+    if (bTokens.has(token)) overlap += 1
+  }
+  return overlap / Math.max(aTokens.size, bTokens.size)
 }
 
 async function sleep(ms: number): Promise<void> {

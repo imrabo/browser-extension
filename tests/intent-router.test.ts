@@ -6,11 +6,10 @@ import {
 } from '../utils/intent-router'
 
 describe('intent-router', () => {
-  it('routes navigate prompt to browser navigate action', () => {
-    const action = routeDeterministicAction('navigate to Nagpur')
+  it('routes domain prompt to browser navigate action', () => {
+    const action = routeDeterministicAction('open x.com')
     expect(action?.type).toBe('BROWSER_NAVIGATE')
-    expect((action?.payload as { url?: string }).url).toContain('google.com/search')
-    expect((action?.payload as { url?: string }).url).toContain('Nagpur')
+    expect((action?.payload as { url?: string }).url).toContain('https://x.com')
   })
 
   it('routes reload prompt to browser reload action', () => {
@@ -18,8 +17,8 @@ describe('intent-router', () => {
     expect(action?.type).toBe('BROWSER_RELOAD')
   })
 
-  it('corrects api fallback for browser intent', () => {
-    const corrected = enforceIntentActionConsistency('navigate to Nagpur', {
+  it('keeps explicit search for browser intent fallback', () => {
+    const corrected = enforceIntentActionConsistency('search for Nagpur', {
       action: {
         type: 'EXECUTE_API',
         payload: {
@@ -30,6 +29,7 @@ describe('intent-router', () => {
     })
 
     expect(corrected.action?.type).toBe('BROWSER_NAVIGATE')
+    expect((corrected.action?.payload as { url?: string }).url).toContain('google.com/search')
   })
 
   it('keeps api action for explicit api intent', () => {

@@ -63,6 +63,7 @@ export interface SecurityConfig {
   allowedDomains: string[]
   confirmDangerous: boolean
   allowLocalhost: boolean
+  allowedActions?: string[]
 }
 
 export interface AppSettings {
@@ -93,6 +94,9 @@ export interface BrowserContext {
   title: string
   selectionText?: string
   activeElementText?: string
+  inputs?: Array<{ id?: string; name?: string; placeholder?: string; type?: string }>
+  buttons?: Array<{ text?: string; ariaLabel?: string; role?: string }>
+  links?: Array<{ text?: string; href?: string }>
 }
 
 export interface ChatSession {
@@ -161,7 +165,57 @@ export interface AiProcessMessage {
   }
 }
 
-export type RuntimeMessage = ExecuteActionMessage | AiProcessMessage
+export interface StartTaskMessage {
+  type: 'START_TASK'
+  payload: {
+    input: string
+    config: AIConfig
+    environment: Record<string, string>
+    settings: AppSettings
+    browserContext?: BrowserContext | null
+    messages: Array<{ role: 'user' | 'assistant'; content: string }>
+  }
+}
+
+export interface GetTaskStatusMessage {
+  type: 'GET_TASK_STATUS'
+  payload: { taskId: string }
+}
+
+export interface CancelTaskMessage {
+  type: 'CANCEL_TASK'
+  payload: { taskId: string }
+}
+
+export interface TaskUpdateEventMessage {
+  type: 'TASK_UPDATE'
+  payload: {
+    taskId: string
+    status: 'pending' | 'running' | 'completed' | 'failed' | 'cancelled'
+    currentStep: number
+    totalSteps: number
+    summary?: string
+    error?: string
+  }
+}
+
+export interface TaskCompleteEventMessage {
+  type: 'TASK_COMPLETE'
+  payload: {
+    taskId: string
+    status: 'completed' | 'failed' | 'cancelled'
+    totalSteps: number
+    executedSteps: number
+    error?: string
+  }
+}
+
+export type RuntimeMessage =
+  | ExecuteActionMessage
+  | AiProcessMessage
+  | StartTaskMessage
+  | GetTaskStatusMessage
+  | CancelTaskMessage
 
 export interface RuntimeSuccess<T> {
   ok: true

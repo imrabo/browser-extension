@@ -14,6 +14,7 @@ export const DEFAULT_SECURITY_CONFIG: SecurityConfig = {
   allowedDomains: [],
   confirmDangerous: true,
   allowLocalhost: false,
+  allowedActions: [],
 }
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {

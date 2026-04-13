@@ -107,13 +107,13 @@ export function ChatInput({ onSendText, onRunAction, disabled, chatState }: Chat
   }
 
   return (
-    <footer className="relative border-t border-slate-200 p-3">
+    <>
       <input
         ref={fileInputRef}
         type="file"
         className="hidden"
         onChange={(e) => {
-          const file = e.target.files?.[0]
+          const file = e.currentTarget.files?.[0]
           if (file) {
             addFileMessage(file)
           }
@@ -126,7 +126,7 @@ export function ChatInput({ onSendText, onRunAction, disabled, chatState }: Chat
         accept="image/*"
         className="hidden"
         onChange={(e) => {
-          const file = e.target.files?.[0]
+          const file = e.currentTarget.files?.[0]
           if (file) {
             addImageMessage(file)
           }
@@ -134,49 +134,89 @@ export function ChatInput({ onSendText, onRunAction, disabled, chatState }: Chat
         }}
       />
 
-      <div className="grid grid-cols-[auto_1fr_auto] items-center gap-2">
-        <button
-          type="button"
-          onClick={() => setMenuOpen((prev) => !prev)}
-          disabled={disabled}
-          className="h-9 w-9 rounded-md border border-slate-300 text-sm font-bold text-slate-700 hover:bg-slate-100"
-        >
-          +
-        </button>
+      <div className="fixed bottom-4 inset-x-4 z-50">
+        <div className="mx-auto max-w-3xl">
+          <div className="relative">
+            <div className="flex items-center gap-3 bg-white/80 dark:bg-black/60 backdrop-blur-lg rounded-full px-3 py-2 shadow-lg transition-all duration-200">
+              <button
+                type="button"
+                onClick={() => setMenuOpen((prev) => !prev)}
+                disabled={disabled}
+                className="h-8 w-8 flex items-center justify-center rounded-full text-slate-700 dark:text-white/90 hover:bg-slate-200/40 dark:hover:bg-white/10 transition"
+                aria-label="Open menu"
+              >
+                <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                  <path d="M12 5v14M5 12h14" />
+                </svg>
+              </button>
 
-        <input
-          value={value}
-          onChange={(e) => setValue(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') {
-              void submit()
-            }
-          }}
-          disabled={disabled}
-          placeholder="Type message..."
-          className="h-9 w-full rounded-md border border-slate-300 px-3 text-sm outline-none focus:border-slate-500"
-        />
+              <input
+                value={value}
+                onChange={(e) => setValue(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    void submit()
+                  }
+                }}
+                disabled={disabled}
+                placeholder="Type message..."
+                className="flex-1 bg-transparent dark:text-white/90 text-[#071028] outline-none text-sm placeholder:text-slate-400 dark:placeholder:text-slate-500"
+              />
 
-        <button
-          type="button"
-          onClick={() => void submit()}
-          disabled={disabled}
-          className="h-9 rounded-md bg-slate-900 px-3 text-xs font-medium text-white hover:bg-slate-700"
-        >
-          {chatState === 'thinking' ? 'Thinking...' : chatState === 'executing' ? 'Executing...' : 'Send'}
-        </button>
-      </div>
+              <button
+                type="button"
+                onClick={() => void submit()}
+                disabled={disabled}
+                className="h-8 rounded-full bg-slate-900 px-3 text-xs font-medium text-white hover:bg-slate-700 transition"
+                aria-label="Send message"
+              >
+                {chatState === 'thinking' ? 'Thinking...' : chatState === 'executing' ? 'Executing...' : 'Send'}
+              </button>
+            </div>
 
-      {menuOpen ? (
-        <div className="absolute bottom-14 left-3 z-20 w-56 rounded-lg border border-slate-200 bg-white p-1 shadow-lg">
-          <MenuItem label="Upload File" onClick={() => fileInputRef.current?.click()} />
-          <MenuItem label="Attach Image" onClick={() => imageInputRef.current?.click()} />
-          <MenuItem label="Run API (manual trigger)" onClick={() => setManualApiModalOpen(true)} />
-          <MenuItem label="Insert Environment Variable" onClick={insertEnv} />
-          <MenuItem label="Use Previous Request" onClick={usePreviousRequest} />
+            {menuOpen ? (
+              <div className="absolute bottom-full left-3 mb-2 z-20 w-56 rounded-lg bg-white dark:bg-[#071428] p-1 shadow-md">
+                <MenuItem
+                  label="Upload File"
+                  onClick={() => {
+                    fileInputRef.current?.click()
+                    setMenuOpen(false)
+                  }}
+                />
+                <MenuItem
+                  label="Attach Image"
+                  onClick={() => {
+                    imageInputRef.current?.click()
+                    setMenuOpen(false)
+                  }}
+                />
+                <MenuItem
+                  label="Run API (manual trigger)"
+                  onClick={() => {
+                    setManualApiModalOpen(true)
+                    setMenuOpen(false)
+                  }}
+                />
+                <MenuItem
+                  label="Insert Environment Variable"
+                  onClick={() => {
+                    insertEnv()
+                    setMenuOpen(false)
+                  }}
+                />
+                <MenuItem
+                  label="Use Previous Request"
+                  onClick={() => {
+                    usePreviousRequest()
+                    setMenuOpen(false)
+                  }}
+                />
+              </div>
+            ) : null}
+          </div>
         </div>
-      ) : null}
-    </footer>
+      </div>
+    </>
   )
 }
 
