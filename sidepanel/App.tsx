@@ -6,8 +6,10 @@ import { toUserMessage } from './lib/error-mapper'
 import { TopBar } from './components/menu/TopBar'
 import { ChatMessages } from './components/chat/ChatMessages'
 import { ChatInput } from './components/chat/ChatInput'
+import { ProjectDrawer } from './components/layout/ProjectDrawer'
 import { SettingsMenuModal } from './components/modals/SettingsMenuModal'
 import { ManualApiModal } from './components/modals/ManualApiModal'
+import { runActionQueue } from './lib/action-queue'
 import type { ActionPayload } from '../utils/types'
 
 const aiService = new AIService()
@@ -26,17 +28,42 @@ function App() {
   const setChatState = useImraboStore((s) => s.setChatState)
   const runActionMutation = useExecuteActionMutation()
 
+  const runActions = async (actions: ActionPayload[]): Promise<void> => {
+    setChatState('executing')
+
+    await runActionQueue(actions, {
+      retries: 1,
+      timeoutMs: 30000,
+      execute: async (action) => {
+        const result = await runActionMutation.execute(action)
+        if (result.cancelled) {
+          throw new Error(result.userMessage || 'Execution cancelled')
+        }
+        if (result.planSummary) {
+          addAssistantMessage(`${result.planSummary}${result.risk ? ` (${result.risk} risk)` : ''}`)
+        }
+        return result.response ?? null
+      },
+      onActionStart: (index, action) => {
+        addAssistantMessage(`Running ${index + 1}/${actions.length}: ${action.type}`)
+      },
+      onActionFailure: (index, action, error, attempt) => {
+        console.error('[Imrabo][Queue] action failure', {
+          index,
+          action: action.type,
+          attempt,
+          error,
+        })
+      },
+    })
+
+    setChatState('idle')
+  }
+
   const runAction = (action: ActionPayload) => {
     void (async () => {
       try {
-        setChatState('executing')
-        const result = await runActionMutation.execute(action)
-        if (result.cancelled && result.userMessage) {
-          addAssistantMessage(result.userMessage)
-        } else if (result.planSummary) {
-          addAssistantMessage(`${result.planSummary}${result.risk ? ` (${result.risk} risk)` : ''}`)
-        }
-        setChatState('idle')
+        await runActions([action])
       } catch {
         setChatState('error')
         addAssistantMessage('I could not execute that action safely.')
@@ -71,6 +98,11 @@ function App() {
         return
       }
 
+      if (Array.isArray(response.actions) && response.actions.length > 0) {
+        await runActions(response.actions)
+        return
+      }
+
       addAssistantMessage('I could not derive an action from that response.')
       setChatState('idle')
     } catch (error) {
@@ -85,15 +117,20 @@ function App() {
   }
 
   return (
-    <div className="flex h-screen flex-col bg-slate-50">
-      <TopBar />
-      <ChatMessages messages={messages} chatState={chatState} />
-      <ChatInput
-        onSendText={handleSendText}
-        onRunAction={runAction}
-        disabled={chatState === 'thinking' || chatState === 'executing'}
-        chatState={chatState}
-      />
+    <div className="relative flex h-screen overflow-hidden bg-[linear-gradient(180deg,#f8fafc_0%,#eef2ff_100%)] text-slate-900">
+      <ProjectDrawer />
+      <div className="flex flex-1 flex-col">
+        <TopBar />
+        <div className="flex min-h-0 flex-1 flex-col">
+          <ChatMessages messages={messages} chatState={chatState} />
+          <ChatInput
+            onSendText={handleSendText}
+            onRunAction={runAction}
+            disabled={chatState === 'thinking' || chatState === 'executing'}
+            chatState={chatState}
+          />
+        </div>
+      </div>
       <SettingsMenuModal />
       <ManualApiModal onSubmitAction={runAction} />
     </div>

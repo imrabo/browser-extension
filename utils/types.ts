@@ -10,7 +10,50 @@ export type ApiExecutePayload = {
 }
 
 export type ActionPayload = {
-  type: 'EXECUTE_API' | 'UPLOAD_FILE' | 'USE_ENV' | 'CUSTOM'
+  type:
+    | 'EXECUTE_API'
+    | 'HTTP_GET'
+    | 'HTTP_POST'
+    | 'HTTP_PUT'
+    | 'HTTP_DELETE'
+    | 'UPLOAD_FILE'
+    | 'USE_ENV'
+    | 'CUSTOM'
+    | 'BROWSER_NAVIGATE'
+    | 'BROWSER_OPEN_TAB'
+    | 'BROWSER_FIND'
+    | 'BROWSER_CLICK'
+    | 'BROWSER_INPUT'
+    | 'BROWSER_SCROLL'
+    | 'BROWSER_SELECT'
+    | 'BROWSER_HOVER'
+    | 'BROWSER_SCREENSHOT'
+    | 'BROWSER_GET_DOM'
+    | 'BROWSER_GET_TEXT'
+    | 'PARSE_PAGE'
+    | 'EXTRACT_ENTITIES'
+    | 'SUMMARIZE_PAGE'
+    | 'BROWSER_OPEN_MULTIPLE_TABS'
+    | 'BROWSER_SWITCH_TAB'
+    | 'BROWSER_LIST_TABS'
+    | 'BROWSER_RELOAD'
+    | 'BROWSER_BACK'
+    | 'BROWSER_FORWARD'
+    | 'BROWSER_CLOSE_TAB'
+    | 'DOWNLOAD_FILE'
+    | 'READ_FILE'
+    | 'WRITE_FILE'
+    | 'LIST_FILES'
+    | 'PLAN'
+    | 'THINK'
+    | 'VALIDATE'
+    | 'GET_COOKIES'
+    | 'SET_COOKIES'
+    | 'CLEAR_COOKIES'
+    | 'GET_LOCAL_STORAGE'
+    | 'WAIT'
+    | 'LOG'
+    | 'NOTIFY'
   payload: unknown
 }
 
@@ -45,6 +88,33 @@ export interface ApiHistoryItem {
   error?: string
 }
 
+export interface BrowserContext {
+  url: string
+  title: string
+  selectionText?: string
+  activeElementText?: string
+}
+
+export interface ChatSession {
+  id: string
+  title: string
+  messages: Message[]
+  chatState: ChatState
+  createdAt: number
+  updatedAt: number
+}
+
+export interface ProjectSession {
+  id: string
+  name: string
+  chats: ChatSession[]
+  activeChatId: string
+  envVars: Record<string, string>
+  history: ApiHistoryItem[]
+  createdAt: number
+  updatedAt: number
+}
+
 export type Message =
   | { id: string; role: 'user' | 'assistant'; type: 'text'; content: string }
   | { id: string; type: 'api'; content: ApiResponseData }
@@ -63,6 +133,7 @@ export interface AIConfig {
 
 export interface NormalizedAIResponse {
   action?: ActionPayload
+  actions?: ActionPayload[]
   message?: string
 }
 
@@ -85,6 +156,7 @@ export interface AiProcessMessage {
     config: AIConfig
     environment: Record<string, string>
     settings: AppSettings
+    browserContext?: BrowserContext | null
     messages: Array<{ role: 'user' | 'assistant'; content: string }>
   }
 }
@@ -114,15 +186,9 @@ export interface ExecutionPipelineResult {
 }
 
 export interface PersistedImraboState {
-  messages: Array<
-    | { id: string; role: 'user' | 'assistant'; type: 'text'; content: string }
-    | { id: string; type: 'api'; content: ApiResponseData }
-    | { id: string; type: 'action'; action: ActionPayload }
-    | { id: string; type: 'image'; url: string }
-  >
-  envVars: Record<string, string>
+  projects: ProjectSession[]
+  activeProjectId: string
   aiConfig: AIConfig
   securityConfig: SecurityConfig
   settings: AppSettings
-  history: ApiHistoryItem[]
 }

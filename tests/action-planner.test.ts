@@ -44,4 +44,22 @@ describe('planAction', () => {
     expect(plan.risk).toBe('low')
     expect(plan.summary).toContain('CUSTOM')
   })
+
+  it('creates browser navigation summary', () => {
+    const action: ActionPayload = {
+      type: 'BROWSER_NAVIGATE',
+      payload: { url: 'https://www.google.com/search?q=Nagpur' },
+    }
+
+    const plan = planAction(action, {
+      environment: {},
+      security: {
+        allowedDomains: [],
+        confirmDangerous: true,
+        allowLocalhost: false,
+      },
+    })
+
+    expect(plan.summary).toContain('browser navigation')
+  })
 })

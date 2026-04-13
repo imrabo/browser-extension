@@ -103,4 +103,44 @@ describe('validateAction', () => {
     expect(payload.headers?.Host).toBeUndefined()
     expect(payload.headers?.Authorization).toBe('Bearer abc')
   })
+
+  it('normalizes browser navigation queries into safe URLs', () => {
+    const action: ActionPayload = {
+      type: 'BROWSER_NAVIGATE',
+      payload: {
+        query: 'navigate to Nagpur',
+      },
+    }
+
+    const validated = validateAction(action, openSecurity, {})
+    expect(validated.action.type).toBe('BROWSER_NAVIGATE')
+
+    const payload = validated.action.payload as { url?: string }
+    expect(payload.url).toContain('google.com/search')
+    expect(payload.url).toContain('navigate%20to%20Nagpur')
+  })
+
+  it('asks for confirmation when closing a browser tab', () => {
+    const action: ActionPayload = {
+      type: 'BROWSER_CLOSE_TAB',
+      payload: {},
+    }
+
+    const validated = validateAction(action, openSecurity, {})
+    expect(validated.requiresConfirmation).toBe(true)
+  })
+
+  it('rejects api action for browser intent source text', () => {
+    const action: ActionPayload = {
+      type: 'EXECUTE_API',
+      payload: {
+        method: 'GET',
+        url: 'https://api.example.com',
+      },
+    }
+
+    expect(() => validateAction(action, openSecurity, {}, 'navigate to nagpur')).toThrow(
+      /browser intent cannot use API actions/,
+    )
+  })
 })

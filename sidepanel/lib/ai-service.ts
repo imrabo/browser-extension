@@ -1,4 +1,5 @@
 import type { AIConfig, AIResponse, AppSettings, Message } from '../../utils/types'
+import { getCurrentBrowserContext } from './browser-context'
 import { sendRuntimeMessage } from './runtime'
 
 export class AIService {
@@ -9,6 +10,7 @@ export class AIService {
     settings: AppSettings,
     messages: Message[],
   ): Promise<AIResponse> {
+    const browserContext = await getCurrentBrowserContext()
     const runtimeMessages = messages
       .filter((message): message is Extract<Message, { type: 'text' }> => message.type === 'text')
       .map((message) => ({
@@ -23,6 +25,7 @@ export class AIService {
         config,
         environment,
         settings,
+        browserContext,
         messages: runtimeMessages,
       },
     })

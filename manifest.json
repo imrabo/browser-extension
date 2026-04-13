@@ -3,7 +3,10 @@
   "name": "Imrabo",
   "version": "1.0.0",
   "description": "AI-powered API Workbench in a resizable Chrome side panel.",
-  "permissions": ["storage", "scripting", "activeTab", "webRequest", "sidePanel"],
+  "permissions": ["storage", "scripting", "tabs", "activeTab", "webRequest", "sidePanel", 
+  "downloads", "cookies", "notifications", "webNavigation", "history", "clipboardWrite", "clipboardRead",
+"contextMenus", "alarms", "background"
+],
   "host_permissions": [
     "<all_urls>",
     "http://localhost:1234/*",
